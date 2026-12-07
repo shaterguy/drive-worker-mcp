@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import type { Binding, Command, Dependencies, Drive, DriveFile, Principal, Publication, Route, ToolScope } from './contracts.ts';
 import { fail, ServiceError } from './errors.ts';
 import { canonical, digest, pageText, redact } from './output.ts';
+import { buildKbManualCommand } from './kb-manual.ts';
+import { REQUEST_PROOF_FIELD } from './kb-round-origin.ts';
 
 export const LIMITS = Object.freeze({ commandBytes: 256 * 1024, resultBytes: 1024 * 1024,
   logBytes: 8 * 1024 * 1024, pageBytes: 64 * 1024 });
@@ -104,23 +106,39 @@ export class DriveWorkerService {
   }
   publishManual(p: Principal, input: unknown) { return this.publish(p, input, 'manual'); }
   submitDirect(p: Principal, input: unknown) { return this.publish(p, input, 'direct'); }
-  async publish(p: Principal, input: unknown, route: Route) {
+  async publishKbManual(p:Principal, input:unknown) {
+    const built=buildKbManualCommand(input);
+    return this.publish(p,built,'manual',built.env.KBSEC_REQUEST_BINDING !== undefined);
+  }
+  async publish(p: Principal, input: unknown, route: Route, dedicatedKbRound=false) {
     await this.authorize(p, route === 'manual' ? 'manual:publish' : 'jobs:submit');
-    const command = normalizeCommand(input, route);
+    if (dedicatedKbRound && (route !== 'manual' || !this.deps.kbRoundOrigin)) fail('KB_ROUND_ORIGIN_NOT_READY');
+    const unsealed = normalizeCommand(input, route);
+    let command = unsealed;
     const reply = (publication: Publication) => ({ ...publicationReply(publication),
       ...(command.inputCorrections.length ? { input_corrections: command.inputCorrections } : {}) });
     const { drive, binding } = await this.context(p);
     const folderId = route === 'manual' ? binding.manualFolderId : binding.commandsFolderId;
     await this.folder(drive, folderId, true);
+    const seal = (fileId:string, source = unsealed.body) => {
+      if (!dedicatedKbRound) return unsealed;
+      if (!this.deps.kbRoundOrigin) fail('KB_ROUND_ORIGIN_NOT_READY');
+      const proof=this.deps.kbRoundOrigin.sign(source,fileId,binding.commandsFolderId);
+      const { schema: _schema, ...samePayload }=source;
+      return normalizeCommand({...samePayload, env:{...samePayload.env,[REQUEST_PROOF_FIELD]:proof}},route);
+    };
     let pub = await this.deps.store.getPublication(p.accountId, command.body.job_id);
     if (!pub) {
       const fileId = await drive.reserveFileId();
       if (!FILE_ID.test(fileId)) fail('UPSTREAM_INVALID');
+      command = seal(fileId);
       // No Drive write happens until this immutable ID is durably reserved.
       pub = await this.deps.store.reservePublication({ accountId: p.accountId, jobId: command.body.job_id,
         route, contentHash: command.hash, routingPayloadHash: command.routingPayloadHash,
         routingEligible: command.routingEligible, createdTime: null, fileId, folderId, state: 'PREPARING' });
     }
+    // If a concurrent identical call won the reservation, use its original ID.
+    command = seal(pub.fileId);
     if (pub.accountId !== p.accountId || pub.jobId !== command.body.job_id || pub.route !== route || pub.contentHash !== command.hash) fail('IDEMPOTENCY_CONFLICT');
     if (pub.state === 'PUBLISHED' || pub.state === 'SUBMITTED') return reply(pub);
     if (pub.folderId !== folderId) fail('IDEMPOTENCY_CONFLICT');

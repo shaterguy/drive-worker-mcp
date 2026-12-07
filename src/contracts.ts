@@ -1,3 +1,5 @@
+import type { KbRoundOriginSigner } from './kb-round-origin.ts';
+
 export type Route = 'manual' | 'direct';
 export type PublicationState = 'PREPARING' | 'PUBLISHED' | 'SUBMITTED' | 'UNKNOWN' | 'FAILED';
 export type ToolScope = 'manual:publish' | 'jobs:submit' | 'jobs:read';
@@ -47,6 +49,7 @@ export interface Dependencies {
   driveForAccount(accountId: string): Promise<Drive>;
   assertActiveGrant(principal: Principal): Promise<void>;
   cursorKey: Uint8Array;
+  kbRoundOrigin?: KbRoundOriginSigner;
   maxLogBytes?: number;
   now?: () => Date;
   /** Credential values supplied by the secure auth boundary; never persisted or logged here. */

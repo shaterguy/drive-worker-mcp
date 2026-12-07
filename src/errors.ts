@@ -1,5 +1,6 @@
 const PROFILES = Object.freeze({
   GOOGLE_REAUTH_REQUIRED: { category: 'authentication', retryable: false, action: 'Reconnect Google through the normal sign-in flow.' },
+  KB_ROUND_ORIGIN_NOT_READY: { category: 'configuration', retryable: false, action: 'Keep this exact reviewed job pending; the verified round publication route is not enabled.' },
   INSUFFICIENT_SCOPE: { category: 'scope', retryable: false, action: 'Review the required tool and Google scopes through the normal consent flow.' },
   DRIVE_PERMISSION_DENIED: { category: 'permission', retryable: false, action: 'Review access to the bound Drive resource.' },
   DRIVE_APP_NOT_AUTHORIZED: { category: 'app_access', retryable: false, action: 'Review this app\'s access to the bound Drive resource.' },

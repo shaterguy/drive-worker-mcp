@@ -8,10 +8,11 @@ export interface MountedRuntime {
   poolCounts?: () => PoolCounts;
   recordOAuthOutcome?: OAuthOutcomeWriter;
   checkDatabase(): Promise<void>;
+  kbRoundOriginHealth?: Readonly<{public_key_pem:string;fingerprint:string;enabled:boolean}>;
 }
 interface DeploymentOptions {
   environment: () => Readonly<Record<string, string | undefined>>;
-  load: (config: AuthConfig) => Promise<MountedRuntime>;
+  load: (config: AuthConfig, roundFingerprint?:string) => Promise<MountedRuntime>;
   now?: () => number;
   diagnostics?: DiagnosticOptions;
 }
@@ -26,12 +27,12 @@ export function createDeployment(options: DeploymentOptions) {
   let initializationFailure = '';
   let initialization: 'not_initialized' | 'initializing' | 'initialized' | 'unavailable' = 'not_initialized';
 
-  async function runtime(config: AuthConfig): Promise<MountedRuntime> {
+  async function runtime(config: AuthConfig, roundFingerprint?:string): Promise<MountedRuntime> {
     if (mounted) return mounted;
     if (pending) return pending;
     if (now() < retryAfter) throw new AuthBoundaryError('AUTH_UNAVAILABLE');
     initialization = 'initializing';
-    pending = Promise.resolve().then(() => options.load(config)).then(value => {
+    pending = Promise.resolve().then(() => options.load(config,roundFingerprint)).then(value => {
       mounted = value;
       initialization = 'initialized';
       return value;
@@ -55,18 +56,21 @@ export function createDeployment(options: DeploymentOptions) {
     let configured = false;
     let database: 'not_checked' | 'schema_present' | 'unavailable' = 'not_checked';
     try {
-      const config = loadAuthConfig(options.environment());
+      const env = options.environment();
+      const config = loadAuthConfig(env);
       configured = true;
       assertRequestOrigin(request, config);
       diagnostic?.markPhase('runtime_init');
-      const active = await runtime(config);
+      // Do not enable a new publisher in Vercel Preview even if it inherited an unexpected pin setting.
+      const active = await runtime(config,env.VERCEL_ENV==='preview' ? undefined : env.KB_ROUND_MANUAL_ORIGIN_FINGERPRINT);
       diagnostic?.setPoolReader(active.poolCounts);
       if (health) {
         try { await active.checkDatabase(); database = 'schema_present'; }
         catch { database = 'unavailable'; throw new AuthBoundaryError('AUTH_UNAVAILABLE'); }
         return noStore(Response.json({ service: 'drive-worker-mcp', status: 'alive', configured,
           runtime: initialization, database, authentication: 'verification_pending', user_ready: false,
-          google_callback_path: GOOGLE_CALLBACK_PATH }));
+          google_callback_path: GOOGLE_CALLBACK_PATH,
+          ...(active.kbRoundOriginHealth ? {kb_round_origin:active.kbRoundOriginHealth} : {}) }));
       }
       // Preserve the maintained OAuth wrapper's 401/403 responses and challenge headers.
       return noStore(await active.fetch(request,diagnostic));

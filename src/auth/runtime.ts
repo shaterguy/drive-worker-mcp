@@ -13,6 +13,7 @@ import { DriveWorkerService } from '../service.ts';
 import { handleMcpRequest } from '../mcp.ts';
 import { ServiceError } from '../errors.ts';
 import { createRefreshHandler } from './refresh.ts';
+import { deriveKbRoundOrigin, kbRoundOriginStatus } from '../kb-round-origin.ts';
 
 /** Exact external surface. Server-only auth.api helpers are never blanket-mounted. */
 const AUTH_METHODS: Readonly<Record<string,readonly string[]>> = Object.freeze({
@@ -29,8 +30,10 @@ const AUTH_METHODS: Readonly<Record<string,readonly string[]>> = Object.freeze({
 });
 
 /** Candidate, deliberately not invoked by the deployment scaffold. */
-export function createRuntime(config: AuthConfig, pool: Pool, cursorKey: Uint8Array) {
+export function createRuntime(config: AuthConfig, pool: Pool, cursorKey: Uint8Array, roundFingerprint?:string) {
   if (cursorKey.byteLength < 32) throw new AuthBoundaryError('AUTH_CONFIGURATION_INVALID');
+  const origin=deriveKbRoundOrigin(config);
+  const originStatus=kbRoundOriginStatus(origin,roundFingerprint);
   const authority = new PostgresAuthAuthority(pool,config.resource,config.issuer);
   const auth = createAuth(config,pool,authority);
   const driveForAccount = async (id: string) => new GoogleDrive({ getAccessToken:accessTokenForTenant(auth,authority,id) });
@@ -53,7 +56,7 @@ export function createRuntime(config: AuthConfig, pool: Pool, cursorKey: Uint8Ar
       assertActiveGrant: async value=>{
         try {await authority.assertActiveGrant(value);}
         catch (error) {throw new ServiceError(error instanceof AuthBoundaryError ? error.code : 'AUTH_UNAVAILABLE');}
-      }, cursorKey,
+      }, cursorKey, ...(originStatus.enabled ? {kbRoundOrigin:origin} : {}),
       redact: value => {
         for (const secret of [...secrets].sort((a,b)=>b.length-a.length)) if (secret) {
           if (secret.length<8 && value.includes(secret)) return '[REDACTED]';
@@ -66,7 +69,7 @@ export function createRuntime(config: AuthConfig, pool: Pool, cursorKey: Uint8Ar
   });
   const ui = createUi(auth,config,connections);
   const orderedAuth={handler:createRefreshHandler(pool,request=>auth.handler(request))};
-  return { auth, authority, connections, fetch:createRuntimeRouter(config,{auth:orderedAuth,ui,mcp}) };
+  return { auth, authority, connections, kbRoundOriginHealth:originStatus, fetch:createRuntimeRouter(config,{auth:orderedAuth,ui,mcp}) };
 }
 
 /** The same router is dependency-injected for secret-free boundary fixtures. */

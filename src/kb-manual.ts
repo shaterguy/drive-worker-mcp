@@ -1,4 +1,7 @@
 import * as z from 'zod/v4';
+import { createHash } from 'node:crypto';
+import { REQUEST_COMMAND } from './kb-round-origin.ts';
+import { fail } from './errors.ts';
 const symbol = z.string().regex(/^[0-9]{6}$/);
 const signal = { issued_at: z.number().int().positive(), account_ref: z.string().regex(/^[a-f0-9]{64}$/) };
 const order = z.discriminatedUnion('action', [
@@ -13,7 +16,7 @@ export const kbManualSchema = z.strictObject({
     z.strictObject({ operation: z.literal('signal-snapshot'), ...signal, candidate_symbols: z.array(symbol).max(5).optional() }),
     z.strictObject({ operation: z.literal('snapshot') }),
     z.strictObject({ operation: z.literal('read'), tr: z.string().regex(/^[A-Z][A-Z0-9]{3,15}$/), fields: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])), offset: z.number().int().nonnegative().optional() }),
-    z.strictObject({ operation: z.literal('execute'), ...signal, orders: z.array(order).min(1), execution_context: z.record(z.string(), z.json()).optional() }),
+    z.strictObject({ operation: z.literal('execute'), ...signal, orders: z.array(order).min(1) }),
     z.strictObject({ operation: z.literal('record-hold'), ...signal }),
     z.strictObject({ operation: z.literal('broker-day'), day: z.string().regex(/^[0-9]{8}$/) }),
     z.strictObject({ operation: z.literal('order'), order_id: z.string().regex(/^[a-f0-9]{24}$/) }),
@@ -35,12 +38,16 @@ export function buildKbManualCommand(input: unknown) {
     command = "python3 -c 'print(\"KB_MANUAL_PUBLICATION_TEST_ONLY\")'";
     payload = {};
   }
-  if (args.request.operation === 'execute' && args.request.orders.some(o => o.action === 'buy') && !args.request.execution_context) {
-    throw new Error('Buy drafts require the existing execution_context.');
+  const stdin = JSON.stringify(payload);
+  if (operation === 'execute' && Buffer.byteLength(stdin, 'utf8') > 32768) fail('KB_REQUEST_TOO_LARGE');
+  const env: Record<string,string> = { KBSEC_DRIVEWORKER_TARGET: args.target_server };
+  if (args.request.operation === 'execute') {
+    env.KBSEC_ORDER_FORMAT = 'order_terms_v1';
+    command = REQUEST_COMMAND;
+    env.KBSEC_REQUEST_BINDING = JSON.stringify({schema:'kbsec-manual-request-v2',
+      job_id:args.job_id,account_ref:args.request.account_ref,
+      stdin_sha256:createHash('sha256').update(stdin,'utf8').digest('hex')});
   }
-  return {
-    job_id: args.job_id, command, cwd: '/data/data/com.termux/files/home',
-    timeout_ms: 120000, target_server: args.target_server,
-    env: { KBSEC_DRIVEWORKER_TARGET: args.target_server }, stdin: JSON.stringify(payload)
-  };
+  return {job_id:args.job_id, command, cwd:'/data/data/com.termux/files/home',
+    timeout_ms:120000,target_server:args.target_server,env,stdin};
 }

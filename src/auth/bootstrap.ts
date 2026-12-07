@@ -19,7 +19,7 @@ export async function awaitAuthContext(context: Promise<unknown>, timeoutMillis 
 }
 
 /** No environment values, database errors, or provider credentials are logged or returned. */
-export async function loadRuntime(config: AuthConfig): Promise<MountedRuntime> {
+export async function loadRuntime(config: AuthConfig, roundFingerprint?:string): Promise<MountedRuntime> {
   const pool = new Pool({ connectionString: config.databaseUrl, max: 3,
     connectionTimeoutMillis: 5_000, idleTimeoutMillis: 10_000, maxLifetimeSeconds: 300,
     query_timeout: 5_000, statement_timeout: 5_000, idle_in_transaction_session_timeout: 10_000,
@@ -30,9 +30,10 @@ export async function loadRuntime(config: AuthConfig): Promise<MountedRuntime> {
   try {
     await assertSchemaPresent(pool);
     databaseReady = true;
-    const runtime = createRuntime(config, pool, deriveCursorKey(config));
+    const runtime = createRuntime(config, pool, deriveCursorKey(config), roundFingerprint);
     await awaitAuthContext(runtime.auth.$context);
     return { fetch: (request,diagnostic) => runtime.fetch(request,diagnostic), checkDatabase: () => assertSchemaPresent(pool),
+      kbRoundOriginHealth: runtime.kbRoundOriginHealth,
       recordOAuthOutcome: createOAuthOutcomeWriter(pool),
       poolCounts: () => ({total:pool.totalCount,idle:pool.idleCount,waiting:pool.waitingCount}) };
   } catch {
