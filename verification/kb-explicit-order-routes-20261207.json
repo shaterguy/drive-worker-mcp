@@ -1,0 +1,17 @@
+{
+  "date_kst": "2026-12-07",
+  "version": "0.1.0-dev10",
+  "production_baseline_deployment": "dpl_LjmYjV5xxxBx3VCxo21qmUR9vkXG",
+  "production_baseline_source_files_verified": 34,
+  "change": "Normalize strict execution_context.order_routes into signed stdin.orders[].order_route before publication.",
+  "default_route": "S when omitted",
+  "explicit_routes": ["S", "K", "N"],
+  "route_specific_tests": 11,
+  "full_suite_tests": 150,
+  "full_suite_passed": 150,
+  "typecheck": "PASS",
+  "broker_calls_in_validation": 0,
+  "live_order_publications_in_validation": 0,
+  "preserved": ["manual-only publication", "existing publisher key", "exact stdin binding", "account binding", "job idempotency", "current production service and auth source"],
+  "rejected": ["invalid routes", "unbound symbols", "routes on cancellations", "unknown execution context fields", "changed-route retries using the same job ID", "route tampering after signing"]
+}
