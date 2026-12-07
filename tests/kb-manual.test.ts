@@ -76,6 +76,32 @@ test('same economics in a fresh request are independent; altered retry cannot ov
   assert.deepEqual(drive.writes,['manual','manual']);
 });
 
+test('immediately moved KB original keeps its exact signature and completes publication',async()=>{
+  const {drive,origin,principal,service,args}=requestFixture();
+  const create=drive.createJson.bind(drive),metadata=drive.getMetadata.bind(drive);
+  drive.getMetadata=async id=>structuredClone(await metadata(id));
+  let originalBytes:Uint8Array|null=null;
+  drive.createJson=async(...input)=>{
+    await create(...input);
+    const file=drive.files.get(input[0])!;
+    originalBytes=file.bytes.slice();
+    file.meta.parents=['commands'];file.meta.version='2';
+  };
+  const publication=await service.publishKbManual(principal,args);
+  assert.equal(publication.publication_status,'PUBLISHED');
+  assert.equal(publication.execution_status,'SUBMITTED_UNCONFIRMED');
+  assert.equal(publication.execution_observed,false);
+  const file=drive.files.get(publication.command_file_id)!;
+  assert.deepEqual(file.bytes,originalBytes);
+  const body=JSON.parse(new TextDecoder().decode(file.bytes));
+  const {KBSEC_REQUEST_ORIGIN:signature,...env}=body.env;
+  const statement=canonical({schema:'kb-manual-publication-origin-v2',file_id:publication.command_file_id,
+    commands_folder_id:'commands',route:'manual',payload:{...body,env}});
+  assert.equal(verify(null,Buffer.from(statement),origin.publicKeyPem,Buffer.from(signature,'base64url')),true);
+  assert.equal((await service.publishKbManual(principal,args)).command_file_id,publication.command_file_id);
+  assert.deepEqual(drive.writes,['manual']);assert.equal(drive.reserved,1);
+});
+
 test('oversized KB execution bodies are rejected before any manual publication',async()=>{
   const {drive,principal,service,args}=requestFixture();
   const orders=Array.from({length:500},()=>({...args.request.orders[0]}));

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DriveWorkerService, normalizeCommand } from '../src/service.ts';
 import { FakeDrive, FakeStore } from './fakes.ts';
-import type { Principal, ToolScope } from '../src/contracts.ts';
+import type { DriveFile, Principal, ToolScope } from '../src/contracts.ts';
 
 const command = { job_id: 'MANUAL-TEST-1', command: 'printf harmless', cwd: '/tmp', timeout_ms: 1000 };
 function setup() {
@@ -20,6 +20,16 @@ function setup() {
   return { store, drives, drive: drives.get('a')!, service, p };
 }
 function code(expected: string) { return (e: unknown) => !!e && typeof e === 'object' && 'code' in e && e.code === expected; }
+function publicationRaceSetup() {
+  const fixture = setup(), getMetadata = fixture.drive.getMetadata.bind(fixture.drive);
+  // Production reads return independent snapshots, never live mutable objects.
+  fixture.drive.getMetadata = async id => structuredClone(await getMetadata(id));
+  return fixture;
+}
+function moveOriginal(drive: FakeDrive, id: string) {
+  Object.assign(drive.files.get(id)!.meta, { parents: ['a-commands'], version: '2',
+    modifiedTime: '2026-01-01T00:00:01.000Z' });
+}
 
 test('command normalization is stable across key order and refuses unknown destinations', () => {
   const a = normalizeCommand({ ...command, env: { B: '2', A: '1' } }, 'manual');
@@ -55,6 +65,140 @@ test('lost create response reconciles the fixed ID without making a second file'
   const r = await service.publishManual(p, command);
   assert.equal(r.publication_status, 'PUBLISHED'); assert.equal(drive.writes.length, 1);
   await service.publishManual(p, command); assert.equal(drive.writes.length, 1);
+});
+test('manual original moved before the first readback is still a completed publication', async () => {
+  const { service, drive, store, p } = publicationRaceSetup(), create = drive.createJson.bind(drive);
+  drive.createJson = async (...args) => { await create(...args); moveOriginal(drive, args[0]); };
+  const first = await service.publishManual(p, command);
+  assert.equal(first.publication_status, 'PUBLISHED');
+  assert.equal(first.execution_status, 'SUBMITTED_UNCONFIRMED');
+  assert.equal(first.execution_observed, false);
+  assert.equal(first.command_file_id, 'reserved-1');
+  assert.deepEqual(drive.writes, ['a-manual']);
+  assert.equal(store.publications.get(store.key('a', command.job_id))!.folderId, 'a-manual');
+  const again = await service.publishManual(p, command);
+  assert.equal(again.publication_status, 'PUBLISHED');
+  assert.equal(again.command_file_id, first.command_file_id);
+  assert.equal(drive.reserved, 1); assert.equal(drive.writes.length, 1);
+});
+test('manual original moved during body read is rechecked at the same ID without another create', async () => {
+  const { service, drive, p } = publicationRaceSetup(), read = drive.readBytes.bind(drive);
+  let moved = false;
+  drive.readBytes = async (...args) => {
+    const bytes = await read(...args);
+    if (!moved) { moved = true; moveOriginal(drive, args[0]); }
+    return bytes;
+  };
+  const publication = await service.publishManual(p, command);
+  assert.equal(publication.publication_status, 'PUBLISHED');
+  assert.equal(publication.execution_status, 'SUBMITTED_UNCONFIRMED');
+  assert.equal(publication.execution_observed, false);
+  assert.deepEqual(drive.reads, ['reserved-1', 'reserved-1']);
+  assert.deepEqual(drive.writes, ['a-manual']); assert.equal(drive.reserved, 1);
+});
+test('lost response followed by same-job readback recovers the moved original and never reposts', async () => {
+  const { service, drive, store, p } = publicationRaceSetup();
+  const create = drive.createJson.bind(drive), metadata = drive.getMetadata.bind(drive);
+  let loseReadback = true;
+  drive.createJson = async (...args) => {
+    await create(...args); moveOriginal(drive, args[0]); throw new Error('fixture lost create response');
+  };
+  drive.getMetadata = async id => {
+    if (id.startsWith('reserved-') && drive.files.has(id) && loseReadback) {
+      loseReadback = false; throw new Error('fixture lost metadata response');
+    }
+    return metadata(id);
+  };
+  await assert.rejects(service.publishManual(p, command), code('SUBMISSION_OUTCOME_UNKNOWN'));
+  const reserved = structuredClone(store.publications.get(store.key('a', command.job_id))!);
+  assert.equal(reserved.state, 'UNKNOWN');
+  const recovered = await service.publishManual(p, command);
+  assert.equal(recovered.publication_status, 'PUBLISHED');
+  assert.equal(recovered.command_file_id, reserved.fileId);
+  assert.equal(recovered.execution_observed, false);
+  assert.equal(store.publications.get(store.key('a', command.job_id))!.contentHash, reserved.contentHash);
+  assert.deepEqual(drive.writes, ['a-manual']); assert.equal(drive.reserved, 1);
+});
+test('Commands recovery refuses a different identity, destination, metadata, or body', async t => {
+  type StoredFile = { meta: DriveFile; bytes: Uint8Array };
+  const variants: [string, (file: StoredFile) => void][] = [
+    ['file ID', file => { file.meta.id = 'different-file'; }],
+    ['job name', file => { file.meta.name = 'MANUAL-OTHER.json'; }],
+    ['MIME type', file => { file.meta.mimeType = 'text/plain'; }],
+    ['created time', file => { file.meta.createdTime = 'not-a-date'; }],
+    ['missing created time', file => { delete file.meta.createdTime; }],
+    ['unbound folder', file => { file.meta.parents = ['b-commands']; }],
+    ['multiple folders', file => { file.meta.parents = ['a-manual', 'a-commands']; }],
+    ['trash', file => { file.meta.trashed = true; }],
+    ['body hash', file => { file.bytes = new TextEncoder().encode('changed'); }],
+    ['checksum', file => { file.meta.md5Checksum = '0'.repeat(32); }],
+  ];
+  for (const [name, change] of variants) await t.test(name, async () => {
+    const { service, drive, store, p } = publicationRaceSetup(), create = drive.createJson.bind(drive);
+    drive.createJson = async (...args) => {
+      await create(...args); moveOriginal(drive, args[0]); change(drive.files.get(args[0])!);
+    };
+    await assert.rejects(service.publishManual(p, command), code('SUBMISSION_OUTCOME_UNKNOWN'));
+    assert.equal(store.publications.get(store.key('a', command.job_id))!.state, 'UNKNOWN');
+    assert.deepEqual(drive.writes, ['a-manual']); assert.equal(drive.reserved, 1);
+  });
+});
+test('body tampering during a folder move cannot use the publication recheck to pass', async () => {
+  const { service, drive, p } = publicationRaceSetup(), read = drive.readBytes.bind(drive);
+  let moved = false;
+  drive.readBytes = async (...args) => {
+    const bytes = await read(...args);
+    if (!moved) {
+      moved = true; moveOriginal(drive, args[0]);
+      const file = drive.files.get(args[0])!;
+      file.bytes = new TextEncoder().encode(new TextDecoder().decode(bytes).replace('harmless', 'tampered'));
+      assert.equal(file.bytes.length, bytes.length);
+    }
+    return bytes;
+  };
+  await assert.rejects(service.publishManual(p, command), code('SUBMISSION_OUTCOME_UNKNOWN'));
+  assert.deepEqual(drive.reads, ['reserved-1', 'reserved-1']);
+  assert.deepEqual(drive.writes, ['a-manual']);
+});
+test('changed original metadata during a move is refused before reconciliation', async t => {
+  const variants: [string, (meta: DriveFile) => void][] = [
+    ['file ID', meta => { meta.id = 'different-file'; }],
+    ['job name', meta => { meta.name = 'MANUAL-OTHER.json'; }],
+    ['created time', meta => { meta.createdTime = '2026-01-02T00:00:00.000Z'; }],
+    ['trash', meta => { meta.trashed = true; }],
+    ['unbound folder', meta => { meta.parents = ['b-commands']; }],
+  ];
+  for (const [name, change] of variants) await t.test(name, async () => {
+    const { service, drive, p } = publicationRaceSetup(), read = drive.readBytes.bind(drive);
+    drive.readBytes = async (...args) => {
+      const bytes = await read(...args); moveOriginal(drive, args[0]); change(drive.files.get(args[0])!.meta);
+      return bytes;
+    };
+    await assert.rejects(service.publishManual(p, command), code('SUBMISSION_OUTCOME_UNKNOWN'));
+    assert.deepEqual(drive.reads, ['reserved-1']); assert.deepEqual(drive.writes, ['a-manual']);
+  });
+});
+test('publication move recovery does not broaden direct submission destinations', async () => {
+  const { service, drive, p } = publicationRaceSetup(), create = drive.createJson.bind(drive);
+  drive.createJson = async (...args) => {
+    await create(...args); drive.files.get(args[0])!.meta.parents = ['a-manual'];
+  };
+  await assert.rejects(service.submitDirect(p, command), code('SUBMISSION_OUTCOME_UNKNOWN'));
+  assert.deepEqual(drive.writes, ['a-commands']);
+});
+test('publication move recovery leaves strict Result stability unchanged', async () => {
+  const { service, drive, p } = publicationRaceSetup();
+  await service.publishManual(p, command);
+  drive.put('r', `${command.job_id}.json`, 'a-results', JSON.stringify({ schema: 'drive-worker-result-v1',
+    job_id: command.job_id, command_file_id: 'reserved-1', status: 'DONE' }), 'application/json');
+  const read = drive.readBytes.bind(drive);
+  drive.readBytes = async (...args) => {
+    const bytes = await read(...args);
+    if (args[0] === 'r') drive.files.get('r')!.meta.parents = ['a-commands'];
+    return bytes;
+  };
+  await assert.rejects(service.getStatus(p, { job_id: command.job_id }), code('RESULT_INVALID'));
+  assert.deepEqual(drive.writes, ['a-manual']);
 });
 test('DB failure after Drive create preserves the pre-reserved ID for retry', async () => {
   const { service, drive, store, p } = setup(); store.failStateOnce = true;

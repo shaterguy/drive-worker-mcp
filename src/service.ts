@@ -115,7 +115,8 @@ export class DriveWorkerService {
     if (dedicatedKbRound && (route !== 'manual' || !this.deps.kbRoundOrigin)) fail('KB_ROUND_ORIGIN_NOT_READY');
     const unsealed = normalizeCommand(input, route);
     let command = unsealed;
-    const reply = (publication: Publication) => ({ ...publicationReply(publication),
+    const reply = (publication: Publication, observedInCommands = false) => ({ ...publicationReply(publication),
+      ...(observedInCommands ? { execution_status: 'SUBMITTED_UNCONFIRMED' } : {}),
       ...(command.inputCorrections.length ? { input_corrections: command.inputCorrections } : {}) });
     const { drive, binding } = await this.context(p);
     const folderId = route === 'manual' ? binding.manualFolderId : binding.commandsFolderId;
@@ -153,18 +154,47 @@ export class DriveWorkerService {
       if (!meta && createError instanceof ServiceError && ['GOOGLE_REAUTH_REQUIRED', 'INSUFFICIENT_SCOPE',
         'DRIVE_PERMISSION_DENIED', 'UPSTREAM_RATE_LIMITED'].includes(createError.code)) throw createError;
       if (!meta && createError instanceof ServiceError) throw new ServiceError('SUBMISSION_OUTCOME_UNKNOWN', createError.upstream);
-      if (!fileInFolder(meta, folderId, `${pub.jobId}.json`, true) || meta.id !== pub.fileId || !meta.createdTime
-        || !Number.isFinite(Date.parse(meta.createdTime))) fail('SUBMISSION_OUTCOME_UNKNOWN');
-      const text = await this.stableRead(drive, meta, LIMITS.commandBytes, 'SUBMISSION_OUTCOME_UNKNOWN');
-      if (digest(text) !== pub.contentHash) fail('SUBMISSION_OUTCOME_UNKNOWN');
+      meta = await this.publicationReadback(drive, binding, pub, meta);
       pub = await this.deps.store.setPublicationState(p.accountId, pub.jobId, route === 'manual' ? 'PUBLISHED' : 'SUBMITTED', meta.createdTime);
-      return reply(pub);
+      return reply(pub, route === 'manual' && meta.parents?.[0] === binding.commandsFolderId);
     } catch (e) {
       try { await this.deps.store.setPublicationState(p.accountId, pub.jobId, 'UNKNOWN'); } catch { /* Preserve the original durable reservation. */ }
       if (e instanceof ServiceError && ['GOOGLE_REAUTH_REQUIRED', 'INSUFFICIENT_SCOPE',
         'DRIVE_PERMISSION_DENIED', 'UPSTREAM_RATE_LIMITED'].includes(e.code)) throw e;
       throw new ServiceError('SUBMISSION_OUTCOME_UNKNOWN', e instanceof ServiceError ? e.upstream : undefined);
     }
+  }
+  async publicationReadback(drive: Drive, binding: Binding, pub: Publication, initial: DriveFile | null) {
+    const error = 'SUBMISSION_OUTCOME_UNKNOWN';
+    const valid = (meta: DriveFile | null): meta is DriveFile => !!meta && meta.id === pub.fileId
+      && (fileInFolder(meta, pub.folderId, `${pub.jobId}.json`, true)
+        || pub.route === 'manual' && fileInFolder(meta, binding.commandsFolderId, `${pub.jobId}.json`, true))
+      && !!meta.createdTime && Number.isFinite(Date.parse(meta.createdTime))
+      && (!pub.createdTime || meta.createdTime === pub.createdTime);
+    const identity = (meta: DriveFile) => canonical({ id: meta.id, name: meta.name, mimeType: meta.mimeType,
+      parents: meta.parents ?? [], trashed: meta.trashed ?? false, createdTime: meta.createdTime,
+      version: meta.version ?? '', modifiedTime: meta.modifiedTime ?? '', size: meta.size ?? '', md5: meta.md5Checksum ?? '' });
+    let meta = initial;
+    // Only the existing original can be reconciled. This path never creates,
+    // moves, or executes a file and leaves Result/log stability checks unchanged.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!valid(meta)) fail(error);
+      const before = structuredClone(meta);
+      const bytes = await drive.readBytes(pub.fileId, LIMITS.commandBytes);
+      if (createHash('sha256').update(bytes).digest('hex') !== pub.contentHash) fail(error);
+      const after = await drive.getMetadata(pub.fileId);
+      if (!valid(after) || after.createdTime !== before.createdTime) fail(error);
+      const md5 = createHash('md5').update(bytes).digest('hex');
+      if ([before, after].some(m => m.md5Checksum && m.md5Checksum !== md5)) fail(error);
+      if (identity(before) === identity(after)) return after;
+      // A user may move the original between the metadata and body reads.
+      // Re-read that same ID once in Commands; do not relax other mutations.
+      if (attempt !== 0 || pub.route !== 'manual' || before.parents?.[0] !== binding.manualFolderId
+        || after.parents?.[0] !== binding.commandsFolderId || before.mimeType !== after.mimeType
+        || before.size !== after.size || before.md5Checksum !== after.md5Checksum) fail(error);
+      meta = after;
+    }
+    return fail(error);
   }
   text(value: unknown, max = 16384): string | null {
     if (typeof value !== 'string') return null;
