@@ -76,12 +76,98 @@ test('same economics in a fresh request are independent; altered retry cannot ov
   assert.deepEqual(drive.writes,['manual','manual']);
 });
 
+test('explicit order routes become signed order terms and never shell or top-level input',()=>{
+  const {args}=requestFixture();
+  for (const route of ['S','K','N']) {
+    for (const action of ['buy','sell']) {
+      const request={...args.request,orders:[{...args.request.orders[0],action}],
+        execution_context:{order_routes:{'005930':route}}};
+      const original=structuredClone(request);
+      const command=buildKbManualCommand({...args,request});
+      assert.deepEqual(JSON.parse(command.stdin),{...signal,
+        orders:[{...request.orders[0],order_route:route}]});
+      assert.deepEqual(request,original);
+      assert.equal(command.command,REQUEST_COMMAND);
+      assert.equal(JSON.parse(command.env.KBSEC_REQUEST_BINDING!).stdin_sha256,
+        createHash('sha256').update(command.stdin).digest('hex'));
+      assert.ok(!command.stdin.includes('execution_context'));
+    }
+  }
+  const mixed=buildKbManualCommand({...args,request:{...args.request,
+    orders:[...args.request.orders,{action:'sell',symbol:'000660',quantity:1,limit_krw:10000}],
+    execution_context:{order_routes:{'005930':'K'}}}});
+  assert.deepEqual(JSON.parse(mixed.stdin).orders,
+    [{...args.request.orders[0],order_route:'K'},{action:'sell',symbol:'000660',quantity:1,limit_krw:10000}]);
+});
+
+test('route omissions preserve the old wire format; invalid or unbound routes publish nothing',async()=>{
+  const {args,drive,principal,service}=requestFixture();
+  assert.deepEqual(JSON.parse(buildKbManualCommand(args).stdin),{...signal,orders:args.request.orders});
+  const invalid=[null,{}, {order_routes:{}}, {order_routes:null},
+    {order_routes:{'005930':'K'},extra:true},
+    ...['','k','KRX',' K','K ',1,true,null,[],{}].map(route=>({order_routes:{'005930':route}})),
+    {order_routes:{'A005930':'K'}}];
+  for (const execution_context of invalid) {
+    await assert.rejects(service.publishKbManual(principal,{...args,
+      request:{...args.request,execution_context}}));
+  }
+  await assert.rejects(service.publishKbManual(principal,{...args,request:{...args.request,
+    execution_context:{order_routes:{'000660':'K'}}}}),{code:'KB_ORDER_ROUTE_SYMBOL_NOT_ORDERED'});
+  const cancel={action:'cancel',symbol:'005930',broker_order_no:'123'};
+  for (const orders of [[cancel],[...args.request.orders,cancel]]) {
+    await assert.rejects(service.publishKbManual(principal,{...args,request:{...args.request,orders,
+      execution_context:{order_routes:{'005930':'K'}}}}),{code:'KB_ORDER_ROUTE_FOR_CANCEL'});
+  }
+  await assert.rejects(service.publishKbManual(principal,{...args,request:{...args.request,
+    orders:[{...args.request.orders[0],order_route:'K'}]}}));
+  assert.deepEqual(drive.writes,[]);
+});
+
+test('routed publication readback verifies the route signature and rejects a changed-route retry',async()=>{
+  const {args,drive,origin,principal,service}=requestFixture();
+  const routed={...args,request:{...args.request,execution_context:{order_routes:{'005930':'K'}}}};
+  const first=await service.publishKbManual(principal,routed);
+  assert.equal((await service.publishKbManual(principal,routed)).command_file_id,first.command_file_id);
+  assert.deepEqual(drive.writes,['manual']);
+  const body=JSON.parse(new TextDecoder().decode(drive.files.get(first.command_file_id)!.bytes));
+  assert.equal(JSON.parse(body.stdin).orders[0].order_route,'K');
+  const {KBSEC_REQUEST_ORIGIN:signature,...env}=body.env;
+  const statement=(payload:unknown)=>canonical({schema:'kb-manual-publication-origin-v2',
+    file_id:first.command_file_id,commands_folder_id:'commands',route:'manual',payload});
+  const unsigned={...body,env};
+  assert.equal(verify(null,Buffer.from(statement(unsigned)),origin.publicKeyPem,Buffer.from(signature,'base64url')),true);
+  const altered=JSON.parse(body.stdin);altered.orders[0].order_route='S';
+  assert.equal(verify(null,Buffer.from(statement({...unsigned,stdin:JSON.stringify(altered)})),
+    origin.publicKeyPem,Buffer.from(signature,'base64url')),false);
+  await assert.rejects(service.publishKbManual(principal,{...routed,request:{...routed.request,
+    execution_context:{order_routes:{'005930':'N'}}}}),{code:'IDEMPOTENCY_CONFLICT'});
+  assert.deepEqual(drive.writes,['manual']);
+});
+
 test('oversized KB execution bodies are rejected before any manual publication',async()=>{
   const {drive,principal,service,args}=requestFixture();
   const orders=Array.from({length:500},()=>({...args.request.orders[0]}));
   assert.ok(Buffer.byteLength(JSON.stringify({...signal,orders}),'utf8')>32768);
   await assert.rejects(service.publishKbManual(principal,{...args,request:{...args.request,orders}}),{code:'KB_REQUEST_TOO_LARGE'});
   assert.deepEqual(drive.writes,[]);
+});
+
+test('MCP accepts an explicit KRX context and publishes the signed KRX wire once',async()=>{
+  const {args,drive,principal,service}=requestFixture();
+  const handler=createAuthenticatedMcpHandler(service,principal);
+  const client=new Client({name:'kb-route-test',version:'1.0.0'},{versionNegotiation:{mode:'auto'}});
+  try {
+    await client.connect(new StreamableHTTPClientTransport(new URL('https://fixture.invalid/mcp'),
+      {fetch:(url,init)=>handler.fetch(new Request(url,init))}));
+    const reply=await client.callTool({name:'publish_kb_manual_request',arguments:{...args,
+      request:{...args.request,execution_context:{order_routes:{'005930':'K'}}}}});
+    assert.notEqual(reply.isError,true);
+    assert.deepEqual(drive.writes,['manual']);
+    const body=JSON.parse(new TextDecoder().decode(drive.files.get('reserved-1')!.bytes));
+    assert.equal(JSON.parse(body.stdin).orders[0].order_route,'K');
+    assert.ok(body.env.KBSEC_REQUEST_ORIGIN);
+    assert.equal(body.command,REQUEST_COMMAND);
+  } finally {await client.close();await handler.close();}
 });
 
 test('lost create response is recovered using the original file; missing signer publishes nothing',async()=>{
